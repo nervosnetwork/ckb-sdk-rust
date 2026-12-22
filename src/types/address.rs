@@ -222,14 +222,28 @@ impl fmt::Debug for AddressPayload {
             ScriptHashType::Data2 => "data2",
             _ => "unsupported hash_type",
         };
-        f.debug_struct("AddressPayload")
-            .field("hash_type", &hash_type)
-            .field("code_hash", &self.code_hash(None))
-            .field("args", &self.args())
-            .finish()
+        let mut debug = f.debug_struct("AddressPayload");
+        debug.field("hash_type", &hash_type);
+        if self.is_short_acp() {
+            // The code hash of a short anyone-can-pay payload depends on the network, which an
+            // `AddressPayload` alone does not carry.
+            debug.field("code_hash", &"<network dependent>");
+        } else {
+            debug.field("code_hash", &self.code_hash(None));
+        }
+        debug.field("args", &self.args()).finish()
     }
 }
 
+/// Converts an [`AddressPayload`] into a [`Script`].
+///
+/// Prefer `Script::from(&Address)` when the network is known: it also resolves the
+/// network-dependent code hash of short anyone-can-pay addresses.
+///
+/// # Panics
+///
+/// Panics for a short-format anyone-can-pay payload, whose code hash depends on the network.
+/// Use `Script::from(&Address)` or `payload.code_hash(Some(network))` for that variant.
 impl From<&AddressPayload> for Script {
     fn from(payload: &AddressPayload) -> Script {
         Script::new_builder()
@@ -366,7 +380,10 @@ impl FromStr for Address {
         let (hrp, data, variant) = bech32::decode(input).map_err(|err| err.to_string())?;
         let network =
             NetworkType::from_prefix(&hrp).ok_or_else(|| format!("Invalid hrp: {}", hrp))?;
-        let data = convert_bits(&data, 5, 8, false).unwrap();
+        let data = convert_bits(&data, 5, 8, false).map_err(|err| err.to_string())?;
+        if data.is_empty() {
+            return Err("Invalid input data length 0".to_string());
+        }
         let ty = AddressType::from_u8(data[0])?;
         match ty {
             // payload = 0x01 | code_hash_index | args
@@ -532,7 +549,7 @@ mod old_addr {
             {
                 return Err(format!("Invalid hrp({}) for {}", hrp, network));
             }
-            let data = convert_bits(&data, 5, 8, false).unwrap();
+            let data = convert_bits(&data, 5, 8, false).map_err(|err| err.to_string())?;
             if data.len() != 25 {
                 return Err(format!("Invalid input data length {}", data.len()));
             }
@@ -774,6 +791,47 @@ mod test {
                 Err("ckb2021 format full address must use bech32m encoding".to_string())
             );
         }
+    }
+
+    #[test]
+    fn test_invalid_empty_and_non_canonical_padding_address() {
+        // Checksum-valid addresses whose decoded data is empty.
+        for addr in ["ckb1knzvjw", "ckb1r0jqhv", "ckt1laf3m2"] {
+            assert_eq!(
+                Address::from_str(addr),
+                Err("Invalid input data length 0".to_string())
+            );
+        }
+        // Checksum-valid addresses with non-canonical bit padding.
+        for addr in ["ckb1qpfpkyps", "ckb1q6v80x9", "ckb1qyp9s6ypz"] {
+            assert_eq!(Address::from_str(addr), Err("invalid padding".to_string()));
+        }
+    }
+
+    #[test]
+    fn test_invalid_old_address_data() {
+        assert_eq!(
+            OldAddress::from_input(NetworkType::Mainnet, "ckb1knzvjw"),
+            Err("Invalid input data length 0".to_string())
+        );
+        assert_eq!(
+            OldAddress::from_input(NetworkType::Mainnet, "ckb1qpfpkyps"),
+            Err("invalid padding".to_string())
+        );
+    }
+
+    #[test]
+    fn test_short_acp_payload_debug_and_address_script() {
+        let payload = AddressPayload::new_short(
+            CodeHashIndex::Acp,
+            h160!("0x4fb2be2e5d0c1a3b8694f832350a33c1685d477a"),
+        );
+        let address = Address::new(NetworkType::Mainnet, payload.clone(), false);
+        let debug = format!("{:?}", payload);
+        assert!(debug.contains("<network dependent>"));
+        let script = Script::from(&address);
+        assert_eq!(script.code_hash(), ACP_TYPE_HASH_LINA.clone().pack());
+        assert_eq!(script.args().raw_data(), payload.args());
     }
 
     #[test]
